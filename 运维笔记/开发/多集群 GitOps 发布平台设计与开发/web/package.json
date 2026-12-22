@@ -1,0 +1,16 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@vitejs/plugin-vue": "^5.2.4",
+    "element-plus": "^2.14.10",
+    "playwright": "^1.62.1",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.6",
+    "vue": "^3.5.48",
+    "vue-tsc": "^3.4.4"
+  }
+}
