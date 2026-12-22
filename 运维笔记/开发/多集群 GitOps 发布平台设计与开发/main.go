@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -36,7 +37,7 @@ func openDB(dsn string) Store {
 		log.Fatal("数据库配置无效")
 	}
 	db.SetMaxOpenConns(10)
-	for _, q := range []string{schema, audit} {
+	for _, q := range []string{schema, audit, inventorySQL, clustersSQL, appsSQL} {
 		if _, e = db.Exec(q); e != nil {
 			log.Fatal("数据库连接或建表失败", e)
 		}
@@ -44,11 +45,14 @@ func openDB(dsn string) Store {
 	return Store{db}
 }
 
-const fields = "SELECT id,config,enabled,config_version,health_status,COALESCE(DATE_FORMAT(last_check_at,'%Y-%m-%dT%H:%i:%sZ'),''),last_error FROM argocd_instance WHERE deleted_at IS NULL "
+const fields = `SELECT id,config,enabled,config_version,health_status,COALESCE(DATE_FORMAT(last_check_at,'%Y-%m-%dT%H:%i:%sZ'),''),last_error,
+ COALESCE(cluster_count,0),COALESCE(application_count,0),COALESCE(DATE_FORMAT(last_success,'%Y-%m-%dT%H:%i:%s.%fZ'),''),
+ COALESCE(DATE_FORMAT(last_attempt,'%Y-%m-%dT%H:%i:%s.%fZ'),''),COALESCE(error_message,'')
+ FROM argocd_instance LEFT JOIN argocd_inventory ON argocd_id=id WHERE deleted_at IS NULL `
 
 func scan(row interface{ Scan(...any) error }) (v Instance, e error) {
 	var b []byte
-	if e = row.Scan(&v.ID, &b, &v.Enabled, &v.Version, &v.Health, &v.Last, &v.Error); e == nil {
+	if e = row.Scan(&v.ID, &b, &v.Enabled, &v.Version, &v.Health, &v.Last, &v.Error, &v.Clusters, &v.Apps, &v.Success, &v.Attempt, &v.CollectionError); e == nil {
 		e = json.Unmarshal(b, &v.Config)
 	}
 	return
@@ -104,24 +108,36 @@ func (s Store) check(ctx context.Context, v Instance) (string, error) {
 }
 func (s Store) monitor() {
 	for range time.Tick(15 * time.Second) {
-		rows, e := s.Query(fields + "AND enabled=1 AND JSON_UNQUOTE(config->'$.readonly_credential_id')<>'' AND (last_check_at IS NULL OR TIMESTAMPDIFF(SECOND,last_check_at,UTC_TIMESTAMP())>=CAST(config->>'$.check_interval' AS UNSIGNED)) ORDER BY last_check_at LIMIT 20")
-		if e != nil {
-			log.Print("无法获取待检查实例")
-			continue
-		}
-		var due []Instance
-		for rows.Next() {
-			if v, e := scan(rows); e == nil {
-				due = append(due, v)
-			}
-		}
-		rows.Close()
-		for _, v := range due {
-			if _, e = s.check(context.Background(), v); e != nil {
-				log.Print("检查结果未写入 ", v.ID)
-			}
+		s.collectDue()
+	}
+}
+func (s Store) collectDue() {
+	rows, e := s.Query(fields + "AND enabled=1 AND JSON_UNQUOTE(config->'$.readonly_credential_id')<>'' AND (last_attempt IS NULL OR last_check_at IS NULL OR TIMESTAMPDIFF(SECOND,last_attempt,UTC_TIMESTAMP())>=CAST(config->>'$.check_interval' AS UNSIGNED)) ORDER BY last_attempt LIMIT 20")
+	if e != nil {
+		log.Print("无法获取待检查实例")
+		return
+	}
+	var due []Instance
+	for rows.Next() {
+		if v, e := scan(rows); e == nil {
+			due = append(due, v)
 		}
 	}
+	rows.Close()
+	var wg sync.WaitGroup
+	limit := make(chan struct{}, 4)
+	for _, v := range due {
+		limit <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-limit }()
+			if _, e := s.collect(context.Background(), v); e != nil {
+				log.Print("检查结果未写入 ", v.ID)
+			}
+		}()
+	}
+	wg.Wait()
 }
 func (s Store) handle(c *gin.Context) {
 	var v Instance
@@ -143,12 +159,16 @@ func (s Store) handle(c *gin.Context) {
 			c.JSON(200, v)
 			return
 		}
-		if action == "test" {
+		if action == "refresh" || action == "test" {
 			if !v.Enabled {
 				fail(c, 409, "实例已停用")
 				return
 			}
-			msg, e := s.check(c.Request.Context(), v)
+			fn := s.check
+			if action == "refresh" {
+				fn = s.collect
+			}
+			msg, e := fn(c.Request.Context(), v)
 			if e != nil {
 				dbErr(c, e)
 				return
@@ -157,6 +177,7 @@ func (s Store) handle(c *gin.Context) {
 			return
 		}
 	}
+	prev := v.Config
 	var input Instance
 	if c.ShouldBindJSON(&input) != nil {
 		fail(c, 400, "请提供 JSON 参数")
@@ -212,6 +233,14 @@ func (s Store) handle(c *gin.Context) {
 			return
 		}
 	}
+	if raw != "" && (prev.Server != v.Server || prev.Read != v.Read || prev.CA != v.CA || action == "delete") {
+		for _, table := range []string{"argocd_application", "argocd_cluster", "argocd_inventory"} {
+			if _, e = tx.Exec("DELETE FROM "+table+" WHERE argocd_id=?", v.ID); e != nil {
+				dbErr(c, e)
+				return
+			}
+		}
+	}
 	_, e = tx.Exec("INSERT INTO audit_log(instance_id,action,actor,config_version) VALUES(?,?,?,?)", v.ID, action, os.Getenv("USER"), v.Version+1)
 	if e != nil {
 		dbErr(c, e)
@@ -241,6 +270,7 @@ func (s Store) router() *gin.Engine {
 	r.POST(base, s.handle)
 	r.POST(base+"/test", s.handle)
 	r.GET(base+"/:id", s.handle)
+	r.GET(base+"/:id/:kind", s.resources)
 	r.PUT(base+"/:id", s.handle)
 	r.DELETE(base+"/:id", s.handle)
 	r.POST(base+"/:id/:action", s.handle)

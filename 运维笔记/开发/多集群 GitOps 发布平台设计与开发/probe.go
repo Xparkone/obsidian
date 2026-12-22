@@ -31,6 +31,12 @@ type Config struct {
 	Max      int    `json:"max_concurrency"`
 }
 type Instance struct {
+	Clusters        int    `json:"cluster_count"`
+	Apps            int    `json:"application_count"`
+	Success         string `json:"last_success"`
+	Attempt         string `json:"last_attempt"`
+	CollectionError string `json:"collection_error"`
+
 	Config
 	ID      int64  `json:"id"`
 	Enabled bool   `json:"enabled"`
@@ -62,6 +68,9 @@ func (v *Config) valid() bool {
 type Binding struct{ URL, Read, TokenFile, CA, CAFile string }
 
 func probe(ctx context.Context, v Config) string {
+	return fetch(ctx, v, nil)
+}
+func fetch(ctx context.Context, v Config, snap *Snapshot) string {
 	var bindings []Binding
 	b, e := os.ReadFile(os.Getenv("ARGO_BINDINGS"))
 	if e != nil || json.Unmarshal(b, &bindings) != nil {
@@ -85,7 +94,11 @@ func probe(ctx context.Context, v Config) string {
 			tlsCfg.RootCAs = pool
 		}
 		c := http.Client{Timeout: time.Duration(v.Timeout) * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg, DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-		for _, p := range []string{"/api/v1/session/userinfo", "/api/v1/applications?fields=items.metadata.name"} {
+		paths := []string{"/api/v1/session/userinfo", "/api/v1/applications?fields=items.metadata.name"}
+		if snap != nil {
+			paths = []string{paths[0], "/api/v1/clusters", "/api/v1/applications?fields=metadata.continue,items.metadata.name,items.metadata.namespace,items.spec.project,items.spec.destination,items.spec.syncPolicy.automated,items.status.sync.status,items.status.sync.revision,items.status.sync.revisions,items.status.health.status"}
+		}
+		for _, p := range paths {
 			req, e := http.NewRequestWithContext(ctx, "GET", x.URL+p, nil)
 			if e != nil {
 				return "地址无效"
@@ -97,16 +110,31 @@ func probe(ctx context.Context, v Config) string {
 			}
 			var r struct {
 				LoggedIn bool
+				Metadata struct{ Continue string }
 				Items    json.RawMessage
 			}
-			e = json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&r)
+			body, readErr := io.ReadAll(io.LimitReader(res.Body, (32<<20)+1))
+			e = json.Unmarshal(body, &r)
 			res.Body.Close()
+			if readErr != nil || len(body) > 32<<20 {
+				return "响应不完整或超过 32 MiB"
+			}
 			if res.StatusCode != 200 {
-				return fmt.Sprintf("接口返回 HTTP %d", res.StatusCode)
+				return fmt.Sprintf("%s 返回 HTTP %d", strings.Split(p, "?")[0], res.StatusCode)
 			}
-			if e != nil || (strings.Contains(p, "userinfo") && !r.LoggedIn) || (strings.Contains(p, "applications") && !strings.HasPrefix(string(r.Items), "[")) {
-				return "未确认登录或应用列表响应异常"
+			if e != nil || r.Metadata.Continue != "" {
+				return "资源响应无效或分页未完成"
 			}
+			if strings.Contains(p, "userinfo") {
+				if !r.LoggedIn {
+					return "未确认登录"
+				}
+				continue
+			}
+			if !strings.HasPrefix(string(r.Items), "[") || snap != nil && !snap.decode(p, r.Items) {
+				return "资源列表缺失、重复或格式异常"
+			}
+
 		}
 		return ""
 	}

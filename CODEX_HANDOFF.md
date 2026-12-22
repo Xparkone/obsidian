@@ -241,3 +241,9 @@ node --check static/app.js
 - 验证通过：go vet ./...、go test（独立 MySQL 9.7.1 与模拟 TLS 服务）、前端构建、Chrome 增改启停和归档。生产构建有大包警告。
 - 默认 mysqld 缺匹配的 abseil，测试用临时依赖和独立数据库，未修复系统安装。临时预览不保证持久。开发环境请按项目 README 配置独立 MySQL，执行 sh run.sh。
 - 下一步：真实只读联调、持久化采集应用与集群、权限和删除依赖校验。未接入实际 Argo CD、飞书或 Sync。不要在笔记库内保存密钥、安装依赖或初始化数据库文件。
+
+## 2026-12-22 18:19 CST · 多集群 GitOps 发布平台第二阶段
+
+- dpMacbook.local，hermes/main，运维笔记/开发/多集群 GitOps 发布平台设计与开发。已完成集群和应用快照采集、关联查询和前端展示。新增 inventory.go、三份建表 SQL、Inventory.vue 和集成测试，更新 main.go、probe.go、App.vue 和 README。
+- 验证通过：Vue 构建、go vet、MySQL 集成、模拟 TLS、Chrome 资源筛选与手动刷新。两实例同名应用隔离，403 和无效响应保留旧数据，合法空列表清理旧记录。临时本机预览已更新，未登记真实实例。
+- 启动用 sh run.sh，验收方法见 README。下一步在独立开发库配置真实只读白名单，验证目标版本与可见范围。单进程采集，无分页拼接，超过 32 MiB 或未完成分页时拒绝覆盖。未实现生产授权或发布。

@@ -1,9 +1,15 @@
 <script setup lang="ts">
+import Inventory from "./Inventory.vue";
 import { computed, ref, onMounted, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 const api = "/api/v1/argocd/instances";
 function blank() {
   return {
+    cluster_count: 0,
+    application_count: 0,
+    last_success: "",
+    last_attempt: "",
+    collection_error: "",
     id: 0,
     config_version: 0,
     name: "",
@@ -78,6 +84,8 @@ async function request(path = "", method = "GET", body?: unknown) {
 async function load() {
   try {
     items.value = await request();
+    if (detail.value)
+      detail.value = items.value.find((x) => x.id === detail.value?.id);
     page.value = Math.min(
       page.value,
       Math.max(1, Math.ceil(rows.value.length / 10)),
@@ -87,7 +95,12 @@ async function load() {
     error.value = "无法读取实例，请检查服务和数据库连接";
   }
 }
-onMounted(load);
+onMounted(() => {
+  load();
+  setInterval(() => {
+    if (!document.hidden && !busy.value && !open.value) load();
+  }, 15000);
+});
 function edit(i = blank()) {
   form.value = { ...i };
   open.value = true;
@@ -259,6 +272,18 @@ const labels = [
             ></template
           ></el-table-column
         >
+        <el-table-column label="集群 / 应用" width="124"
+          ><template #default="{ row }"
+            ><el-button link type="primary" @click="detail = row">{{
+              row.last_success
+                ? row.cluster_count + " / " + row.application_count
+                : "查看资源"
+            }}</el-button
+            ><small v-if="row.collection_error" style="color: #bc6112"
+              >采集失败</small
+            ></template
+          ></el-table-column
+        >
         <el-table-column label="最近检查" min-width="164"
           ><template #default="{ row }">{{
             local(row.last_check_at)
@@ -378,22 +403,26 @@ const labels = [
     <el-dialog
       :model-value="!!detail"
       @close="detail = undefined"
-      title="实例详情"
-      width="min(550px,95%)"
+      destroy-on-close
+      :title="detail?.name + ' · 资源详情'"
+      top="6vh"
+      width="min(1130px,95%)"
       ><template v-if="detail">
-        <h3>{{ detail.name }} · {{ detail.code }}</h3>
-        <p>{{ detail.group_name }} / 配置版本 {{ detail.config_version }}</p>
-        <p>{{ detail.server_url }}</p>
-        <el-alert
-          v-if="detail.last_error"
-          :title="detail.last_error"
-          type="error"
-          :closable="false"
-        />
-        <p v-for="(k, i) in extras" :key="k">
-          {{ labels[i] }}　{{ detail[k] || "—" }}
-        </p>
-        <p>最近检查　{{ local(detail.last_check_at) }}</p></template
+        <Inventory :instance="detail" :request="request" :reload="load"
+          ><h3>{{ detail.name }} · {{ detail.code }}</h3>
+          <p>{{ detail.group_name }} / 配置版本 {{ detail.config_version }}</p>
+          <p>{{ detail.server_url }}</p>
+          <el-alert
+            v-if="detail.last_error"
+            :title="detail.last_error"
+            type="error"
+            :closable="false"
+          />
+          <p v-for="(k, i) in extras" :key="k">
+            {{ labels[i] }}　{{ detail[k] || "—" }}
+          </p>
+          <p>最近检查　{{ local(detail.last_check_at) }}</p></Inventory
+        ></template
       ></el-dialog
     >
   </main>
